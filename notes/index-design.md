@@ -135,6 +135,10 @@ Every experiment run on `unordered_dense`'s index, hash, insert path and benchma
   - [Rebuilding a drifted index at the same size (#363): the drift comes back within one or two turnovers, and the rebuild costs the churn round 4-17% for misses that are faster only in cache](#rebuilding-a-drifted-index-at-the-same-size-363-the-drift-comes-back-within-one-or-two-turnovers-and-the-rebuild-costs-the-churn-round-4-17-for-misses-that-are-faster-only-in-cache) · 2026-10-02 · rejected
   - [A step-1 mask per group so an erase pulls a displaced sibling home without hashing (#364): churned misses 1.12-1.18x faster, the churn round 4-12% slower](#a-step-1-mask-per-group-so-an-erase-pulls-a-displaced-sibling-home-without-hashing-364-churned-misses-112-118x-faster-the-churn-round-4-12-slower) · 2026-10-03 · rejected
   - [Storing the hash per value, for expensive keys (#365): a string erase 4-9% faster, growth no faster, churn a wash, 8% more memory](#storing-the-hash-per-value-for-expensive-keys-365-a-string-erase-4-9-faster-growth-no-faster-churn-a-wash-8-more-memory) · 2026-10-03 · rejected
+  - [`erase_if` and range erase one element at a time: counting the matches first and rebuilding the index once is 1.5-10x faster from a quarter erased](#erase_if-and-range-erase-one-element-at-a-time-counting-the-matches-first-and-rebuilding-the-index-once-is-15-10x-faster-from-a-quarter-erased) · 2026-11-10 · open
+  - [A hint for `back()`'s slot, so the erase after an insert does not hash the moved key: string churn 2-8% faster at no bytes per entry, integer keys gain nothing](#a-hint-for-backs-slot-so-the-erase-after-an-insert-does-not-hash-the-moved-key-string-churn-2-8-faster-at-no-bytes-per-entry-integer-keys-gain-nothing) · 2026-11-10 · open
+  - [Growing the index 4x while it is small: the load factor trade again, rejected](#growing-the-index-4x-while-it-is-small-the-load-factor-trade-again-rejected) · 2026-11-10 · rejected
+  - [clear(clear_mode::sparse) costs what the table holds, not the largest size it had (#381): below one entry per 16 groups each entry is emptied by its own walk, 5-10000x faster for a few entries in a large table, up to 2.2x slower for 1 KB keys just past the threshold](#clearclear_modesparse-costs-what-the-table-holds-not-the-largest-size-it-had-381-below-one-entry-per-16-groups-each-entry-is-emptied-by-its-own-walk-5-10000x-faster-for-a-few-entries-in-a-large-table-up-to-22x-slower-for-1-kb-keys-just-past-the-threshold) · 2026-11-09 · kept
 - [The rehash and its pipeline](#the-rehash-and-its-pipeline)
   - [Indexing the value container in the rehash cost clang a memory latency per element](#indexing-the-value-container-in-the-rehash-cost-clang-a-memory-latency-per-element) · 2026-09-05 · kept
   - [The rehash loop pipelined, and the partitioned rehash it was measured against](#the-rehash-loop-pipelined-and-the-partitioned-rehash-it-was-measured-against) · 2026-09-06 · kept
@@ -161,6 +165,7 @@ Every experiment run on `unordered_dense`'s index, hash, insert path and benchma
   - [Why `absl::Hash` is faster below 32 bytes, and what taking it would cost](#why-abslhash-is-faster-below-32-bytes-and-what-taking-it-would-cost) · 2026-09-09 · rejected
   - [The hash measured against the ones the other libraries ship](#the-hash-measured-against-the-ones-the-other-libraries-ship) · 2026-09-09 · info
   - [`hash_bytes` reads a key of compile-time length 8, 12 or 16 as 4 byte words under gcc and clang: a lookup right after writing a 12 byte key field by field goes 146 -> 40 cycles on both compilers, the hash value unchanged, strings untouched, a key already in memory 1.4 cycles more](#hash_bytes-reads-a-key-of-compile-time-length-8-12-or-16-as-4-byte-words-under-gcc-and-clang-a-lookup-right-after-writing-a-12-byte-key-field-by-field-goes-146---40-cycles-on-both-compilers-the-hash-value-unchanged-strings-untouched-a-key-already-in-memory-14-cycles-more) · 2026-09-27 · kept
+  - [Where `hash_bytes` spends its time in the score, and a prefetch of the key's bytes ahead of the rehash ring: nothing](#where-hash_bytes-spends-its-time-in-the-score-and-a-prefetch-of-the-keys-bytes-ahead-of-the-rehash-ring-nothing) · 2026-11-10 · rejected
 - [Memory: huge pages, segmented_map, teardown order](#memory-huge-pages-segmented_map-teardown-order)
   - [What `segmented_map` gives up in 5.0.0, found in review.](#what-segmented_map-gives-up-in-500-found-in-review) · kept
   - [Those memory figures are a point on the sawtooth, and the octave says something else](#those-memory-figures-are-a-point-on-the-sawtooth-and-the-octave-says-something-else) · 2026-09-07 · method
@@ -2433,8 +2438,9 @@ What this does not say: the scored suite, a ~90-TU binary whose inlining budget 
 
 What an erase costs in `unordered_dense` and what was tried to make it cheaper: the backfill that re-finds the moved value's slot by a second hash, the drift a churned table builds up, and the round trips and prefetches on the erase path. The slot back-pointer that removes the second hash lost twice, because the insert pays what the erase saves. `move_home` is the one drift repair kept.
 
-**Where it stands** (as of 2026-10-03)
+**Where it stands** (as of 2026-11-09)
 
+- `clear(clear_mode::sparse)` empties each entry by its own walk below one entry per 16 groups, and resets every group otherwise or after one visit per group: kept. A few entries in a large table clear 5-10000x faster; 1 KB keys just past the threshold up to 2.2x slower. Plain `clear()` is unchanged and never hashes, so it works after keys were moved out (#381, [clear(clear_mode::sparse) costs what the table holds](#clearclear_modesparse-costs-what-the-table-holds-not-the-largest-size-it-had-381-below-one-entry-per-16-groups-each-entry-is-emptied-by-its-own-walk-5-10000x-faster-for-a-few-entries-in-a-large-table-up-to-22x-slower-for-1-kb-keys-just-past-the-threshold)).
 - Slot back-pointer: rejected, default and knob. String erase by key 0.893-0.915 from 50000 to 4000000, churn a wash, score 0.9870 clang / 0.9729 gcc, +18.6% live bytes on an integer map (#266, [A slot back-pointer, re-tested across the cache boundary](#a-slot-back-pointer-re-tested-across-the-cache-boundary-the-win-is-real-and-it-is-cancelled-by-the-inserts-that-put-the-elements-there)). With distance nibbles: geomean 0.959 ([Three on the value vector](#three-on-the-value-vector-the-one-part-nothing-had-touched-all-keeping-it-dense)).
 - The second hash is about 7 ns for an integer key and about 50 ns for a string key at a million entries ([Why a dense erase is not slow, and where it is](#why-a-dense-erase-is-not-slow-and-where-it-is)).
 - `move_home`: kept, 1.26-1.30x on a miss of a churned table in and out of cache, 1.01-1.10x on a hit, 1.08x on the churn round itself, score 1.000 (re-measured 2026-10-02 with random churn keys; the first measurement read a tenth because its harness churned in sequential keys) ([What `move_home` is actually worth, re-measured](#what-move_home-is-actually-worth-re-measured)). Pulling a sibling home on erase: rejected, churn round 39.9 to 60.3 ns.
@@ -2442,6 +2448,8 @@ What an erase costs in `unordered_dense` and what was tried to make it cheaper: 
 - Storing the hash per value (#365): string erase by key 0.91 clang / 0.96 gcc, build 0.97-1.04, churn a wash, +8% memory; rejected ([Storing the hash per value](#storing-the-hash-per-value-for-expensive-keys-365-a-string-erase-4-9-faster-growth-no-faster-churn-a-wash-8-more-memory)).
 - Rebuilding a churned index at the same size (#363): rejected. The drift is two fifths back after half a turnover and nine tenths after four; a rebuild costs the churn round 4-17% and the misses gain 1.11-1.12x at 52363 entries, 1.02-1.06x at 838860 and lose at 3355443 ([Rebuilding a drifted index at the same size](#rebuilding-a-drifted-index-at-the-same-size-363-the-drift-comes-back-within-one-or-two-turnovers-and-the-rebuild-costs-the-churn-round-4-17-for-misses-that-are-faster-only-in-cache)).
 - Slot-number round trips removed in #260 and #262; the #268 sweep found nothing more ([The #260/#262 sweep run over find and churn](#the-260262-sweep-run-over-find-and-churn-and-it-comes-back-empty)).
+- A hint for `back()`'s slot, written by the last placement and checked by `finish_erase`: string churn 0.92-0.98 at every size on both compilers at no bytes per entry, integer keys lose, so the patch gates on `key_compare_is_call`; open (A hint for `back()`'s slot, 2026-11-10). Growing the index 4x while small: rejected, the load factor trade.
+- `erase_if` and `erase(first, last)` erase one element at a time. A prototype that counts the matches first and rebuilds the index once reads 1.5-10x from a quarter erased and 0.76-0.88 at 0.1% erased with integer keys; open, not in the header (`erase_if` and range erase one element at a time, 2026-11-10).
 - The value walks are bounded for correctness; their 10% clang speedup is an inlining artifact (#254). They carry no `prefetch_index` (#263). Hoisting the moved element's hash: neutral, rejected.
 
 ### Three on the value vector, the one part nothing had touched, all keeping it dense
@@ -2889,6 +2897,212 @@ For integer keys, as expected, it is pure cost (clang build 1.36-1.70x, churn 1.
 **What this says.** The erase half is the slot back-pointer's result again ([A slot back-pointer, re-tested across the cache boundary](#a-slot-back-pointer-re-tested-across-the-cache-boundary-the-win-is-real-and-it-is-cancelled-by-the-inserts-that-put-the-elements-there)): 0.91-0.92 on a string erase by key under clang, less under gcc. The insert pays for it, so churn is a wash. The growth half, the part #266 could not give, is worth at most 2-3% of a build. The pipelined rehash already hides most of a string hash behind its prefetch ring, and a build is mostly inserts that hash their key once anyway. Rejected: neither a default nor an opt-in has a workload where it is worth 8% more memory.
 
 **What it does not say.** Hashes stored as 64 bits. The 32 bit variant the issue sketches would cost 4 bytes per entry and win the same.
+
+### `erase_if` and range erase one element at a time: counting the matches first and rebuilding the index once is 1.5-10x faster from a quarter erased
+
+*2026-11-10 · #388 · open · Ryzen 9 7950X, clang 22 and gcc 16, `scripts/ab/erase_bulk.sh` (`erase_bulk.patch`, `erase_if.cpp`, `erase_range.cpp`, `erase_bulk_check.cpp`)*
+
+`std::erase_if` and `erase(first, last)` call `erase(iterator)` once per element. Each call hashes the erased key, finds its slot, moves `back()` into the hole, hashes that key and repoints its slot. The score runs neither function, so nothing had looked at them.
+
+The prototype (`erase_bulk.patch`, not applied to the header):
+
+- `erase_if` runs the predicate once per element, front to back, into a bitmap from the map's allocator (one bit per element behind the first match; no match allocates nothing). The number of matches is then exact. From `erased * 8 >= survivors` it moves `back()` into each hole without touching the index, then `clear_buckets()` and `fill_buckets_from_values()`. Below that it erases one by one, but the targets are known, so each target's group is prefetched eight erases early and its hash is reused.
+- `erase(first, last)` knows its count up front. From the same gate it does the same moves and one rebuild.
+- Both leave the values in the order the current loop leaves them. A move assignment that throws in the rebuild path clears the map.
+
+ns per element of the map before the erase, median of 5, the timed region covers about two million elements (copies of one master, made and destroyed outside the clock), `uint64_t` values, random predicate. The cells are current/prototype, so above 1 the prototype is faster.
+
+`erase_if`, clang:
+
+| key | entries | 0.1% | 1% | 5% | 10% | 15% | 20% | 30% | 50% | 70% | 95% |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `uint64_t` | 1000 | 1.14 | 1.32 | 1.50 | 1.32 | 0.82 | 0.90 | 1.01 | 1.45 | 2.04 | 3.21 |
+| `uint64_t` | 10000 | 0.88 | 1.24 | 1.31 | 1.17 | 1.33 | 1.47 | 1.61 | 2.02 | 2.57 | 3.52 |
+| `uint64_t` | 100000 | 0.77 | 1.32 | 1.30 | 1.14 | 1.73 | 1.95 | 2.56 | 3.65 | 4.34 | 4.56 |
+| `uint64_t` | 1000000 | 0.76 | 1.38 | 1.41 | 1.18 | 1.93 | 2.24 | 2.43 | 3.09 | 3.86 | 6.26 |
+| `uint64_t` | 4000000 | 0.79 | 1.40 | 1.45 | 1.24 | 1.05 | 1.32 | 1.87 | 3.33 | 5.29 | 10.56 |
+| `std::string` | 1000 | 1.14 | 1.17 | 1.33 | 1.30 | 1.15 | 1.19 | 1.17 | 1.39 | 1.67 | 1.73 |
+| `std::string` | 10000 | 1.04 | 1.27 | 1.32 | 1.21 | 1.18 | 1.21 | 1.24 | 1.57 | 2.15 | 2.53 |
+| `std::string` | 100000 | 1.13 | 1.30 | 1.27 | 1.11 | 1.04 | 1.07 | 1.10 | 1.58 | 2.20 | 2.81 |
+| `std::string` | 1000000 | 1.04 | 1.17 | 1.15 | 1.04 | 1.11 | 1.21 | 1.43 | 2.39 | 3.57 | 3.92 |
+| `std::string` | 4000000 | 1.06 | 1.18 | 1.10 | 1.04 | 1.13 | 1.33 | 1.78 | 3.33 | 5.47 | 7.65 |
+
+gcc agrees: minimum 0.77, maximum 8.95, the same seven cells of 120 below 0.95 (the `uint64_t` 0.1% column from 10000 entries, and 1000 entries at 15-25%).
+
+`erase(first, last)`, clang, the range at the back and at the front of the values:
+
+| key | entries | where | 1% | 10% | 15% | 20% | 30% | 50% | 70% | 95% |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `uint64_t` | 10000 | back | 1.02 | 1.00 | 2.10 | 2.64 | 3.63 | 6.26 | 11.60 | 39.88 |
+| `uint64_t` | 1000000 | back | 1.04 | 0.97 | 3.35 | 3.22 | 6.42 | 11.25 | 19.34 | 48.36 |
+| `uint64_t` | 1000000 | front | 1.01 | 0.94 | 2.98 | 3.65 | 4.85 | 7.38 | 13.06 | 38.62 |
+| `uint64_t` | 4000000 | back | 0.97 | 0.91 | 1.83 | 2.30 | 3.67 | 7.85 | 17.56 | 81.38 |
+| `std::string` | 10000 | back | 0.94 | 0.94 | 0.97 | 1.10 | 1.28 | 1.56 | 1.77 | 2.14 |
+| `std::string` | 100000 | back | 0.94 | 0.94 | 0.72 | 0.86 | 1.09 | 1.50 | 1.85 | 2.31 |
+| `std::string` | 1000000 | back | 1.19 | 1.01 | 0.93 | 1.19 | 1.57 | 2.15 | 2.60 | 3.05 |
+| `std::string` | 4000000 | front | 0.96 | 0.95 | 1.28 | 1.59 | 2.15 | 3.04 | 3.84 | 5.29 |
+
+**What this says.** A rebuild costs 2-4 ns per surviving `uint64_t` entry and 8-20 ns per surviving string entry, a single erase costs 12-55 ns and 50-100 ns, so the rebuild is ahead from 5-15% erased and the gap grows with the share erased. Erasing 95% of four million integer entries takes 25 ns per entry today and 2.2 ns in the prototype. The one by one path with the lookahead is 1.04-1.50x faster than the current loop from 1% to 10% erased.
+
+**Where the prototype loses.** `uint64_t` keys at 0.1% erased read 0.76-0.88: nearly all of the time is the scan, and the scan now stores a bit per element (0.43 to 0.55 ns per element). A single-variant binary read 0.52 against 0.54 for the same cell, so part of this is how the four variants inline into one TU, and it is not settled. At 1000 entries the gate picks the rebuild too early (0.82 at 15%). In `erase(first, last)` a factor of 8 is too early for string keys erased from the back (0.72-0.93 at 15-20%); the columns below the gate run the current code, so 0.94 there is the floor of this harness.
+
+**What it does not say.** One predicate, one value size, no churned index, and the throughput of one erase call per map, not a loop that mixes erases with lookups. The first version of the one by one path, without the lookahead, was 1.3-2x slower than the current loop for integer keys: `perf` put 69% of its cycles on one group compare, the erases no longer overlapped their misses. The gate factor was picked from one sweep and needs a second one per function. Not decided: whether a bitmap allocation inside `erase_if` is acceptable, and that a throwing move assignment clears the map.
+
+### A hint for `back()`'s slot, so the erase after an insert does not hash the moved key: string churn 2-8% faster at no bytes per entry, integer keys gain nothing
+
+*2026-11-10 · no issue · open · Ryzen 9 7950X, clang 22 and gcc 16, `scripts/ab/back_slot_hint.patch`, `scripts/ab/back_pointer.sh` with `AB_PATCH`, `scripts/ab/solo.sh`, `scripts/ab/perwl.sh`*
+
+The slot back-pointer lost because every insert pays 4 bytes and a store for a pointer that only an erase reads. The hint keeps one pointer for the whole table: `place_group` writes the group and the lane it just stored into two members (5 bytes, the map stays at 64). After an insert that is the slot of `m_values.back()`, the element the next erase moves into the hole. `finish_erase` reads the hint, checks that the slot is occupied and holds `back()`'s index, and repoints it without hashing the key. A hint that fails the check falls back to `repoint_value`, so nothing has to keep the hint up to date, and every erase resets it. It hits when an erase follows an insert, which is what a churn does, and misses on the second of two erases in a row.
+
+Instructions per workload of the score, candidate/baseline, clang, the hint on for every key type (`perwl.sh`):
+
+| | `uint64_t` | `std::string` | 64 byte value |
+|---|---|---|---|
+| churn | 0.953 | 0.949 | 0.972 |
+| insert erase | 0.988 | 0.963 | 0.989 |
+| build | 1.013 | 1.003 | 1.012 |
+| iterate, find | 1.000 | 1.000 | 1.000 |
+
+The score itself read 1.0069 over five rounds of `solo.sh`, inside the layout band.
+
+Time across the size axis, patched/base, median of 5, one variant per binary (`back_pointer.sh`), the hint on for every key type:
+
+| | workload | 50000 | 200000 | 800000 | 2000000 | 4000000 |
+|---|---|---|---|---|---|---|
+| string, clang | churn | 0.927 | 1.005 | 0.845 | 0.977 | 0.970 |
+| string, gcc | churn | 0.923 | 0.967 | 0.967 | 0.974 | 0.977 |
+| string, clang | build | 1.000 | 0.995 | 1.014 | 1.010 | 1.008 |
+| string, gcc | build | 0.999 | 0.988 | 0.951 | 0.956 | 1.004 |
+| string, clang | erase by key | 0.994 | 1.002 | 1.004 | 1.003 | 1.006 |
+| string, gcc | erase by iterator | 1.054 | 1.002 | 1.023 | 1.021 | 1.024 |
+| `uint64_t`, clang | churn | 0.988 | 0.976 | 0.997 | 0.883 | 0.854 |
+| `uint64_t`, clang | erase by key | 1.120 | 1.158 | 1.091 | 1.016 | 1.004 |
+| `uint64_t`, clang | erase by iterator | 1.432 | 1.617 | 1.316 | 1.167 | 1.262 |
+| `uint64_t`, gcc | churn | 1.042 | 1.018 | 1.003 | 0.997 | 0.987 |
+| `uint64_t`, gcc | erase by key | 1.064 | 1.060 | 1.042 | 1.030 | 1.021 |
+| `uint64_t`, gcc | find | 1.086 | 1.100 | 1.046 | 1.078 | 1.067 |
+
+The clang string churn cell at 800000 has a base that ran from 136 to 177 ns, so 0.845 is not to be believed; gcc reads 0.967 there. Memory per entry is identical in every cell.
+
+**What this says.** For a string key the hint takes 2-8% off a churn at every size under both compilers, for two stores per insert that do not show in the build. For an integer key it loses: the second hash is one multiply, and with the hint clang's `erase(iterator)` is 1.17-1.62x slower. gcc's integer `find` reads 1.05-1.10x slower, and `find` cannot run the changed code, so that is the inliner in this harness's TU and not the hint. The patch as saved therefore turns the hint on only for `detail::key_compare_is_call<Key>`, the trait the split probe already uses. With that gate, 200000 entries, clang, 3 rounds: integer build 1.014, churn 0.990, erase by key 1.009, erase by iterator 0.999, find 0.997; string churn 0.962, build 0.983, erase by key 1.024.
+
+**What it does not say.** The gated patch was only spot-checked at one size; the full sweep above is the ungated one. The gain on the score is two string workloads, about 0.6% of the geomean in instructions. gcc's string erase by iterator reads 1.02-1.05x slower and was not explained. `mutated_key_found_by_the_backfill_terminates` fails with the hint: a key changed behind the map's back in `back()` is no longer hashed by the next erase, so that erase succeeds where the test expects `std::logic_error`. A ring of the last K slots indexed by `value_idx % K` would also cover erases in a row after inserts in a row; not built, it does not fit the 64 byte map.
+
+### Growing the index 4x while it is small: the load factor trade again, rejected
+
+*2026-11-10 · no issue · rejected · Ryzen 9 7950X, clang 22, `scripts/ab/back_pointer.sh` with a two-line patch (`m_shifts - 2` in `increase_size` below 1024 groups), 3 rounds*
+
+Fewer rehashes on the way up, at the price of an index that is twice as large for half of all sizes. patched/base:
+
+| entries | index against base | `uint64_t` build | `uint64_t` churn | `uint64_t` find | string build | memory, `uint64_t` |
+|---|---|---|---|---|---|---|
+| 700 | same | 0.861 | | 1.012 | 0.930 | 1.000 |
+| 3000 | same | 0.896 | | 0.973 | 0.936 | 1.000 |
+| 12000 | same | 0.966 | | 1.006 | 0.923 | 1.000 |
+| 100 | 2x | 1.289 | | 1.000 | 1.012 | 1.256 |
+| 1500 | 2x | 1.176 | 0.812 | 0.854 | 1.004 | 1.256 |
+| 6000 | 2x | 1.102 | 0.847 | 0.903 | 0.985 | 1.256 |
+
+Where the two growth sequences end on the same index the build is 4-14% faster. Where they do not, the integer build is 10-29% slower and the map 26% larger, and the faster churn and find there are a table at half the load. The first three sizes were picked before the phase was considered and all landed on the favourable side, which is the "never one size" rule again. This is the maximum load factor sweep (#306) with a different knob.
+
+### clear(clear_mode::sparse) costs what the table holds, not the largest size it had (#381): below one entry per 16 groups each entry is emptied by its own walk, 5-10000x faster for a few entries in a large table, up to 2.2x slower for 1 KB keys just past the threshold
+
+*2026-11-09 · #381 · kept · AMD Threadripper PRO 3995WX (shared host, cgroup of ~32 cores with ~20 busy in another job), clang 21.1.8 and gcc 14.2, THP madvise; `scripts/ab/clear_sparse.sh` (new: one header per binary, pinned to core 2, three passes rotating the sides), `scripts/ab/solo.sh` and `perwl.sh`*
+
+`clear()` resets every group's 24 byte header, and the header shares a cache line with nearly every line of the 88 byte block, so a clear writes the whole index: as much as the largest size the table ever had. `clear()` stays that way, because it never calls the hash: keys are not `const`, so a caller may move them out and then clear, and a per-entry clear would hash moved-from keys (the PR #387 review: a `map<std::unique_ptr<int>, int>` whose hash dereferences the pointer segfaults). The per-entry clear is the explicit `clear(clear_mode::sparse)`, documented as hashing every stored key. When `size() < groups / 16`, `clear_slots_of_values()` walks each value's probe sequence from its home group, comparing value indices (never keys), clears the fingerprint of the slot that points at it and decrements the counter of every full group it passed: `slot_of_value`'s walk with `uncount`'s decrement folded in. Nothing is moved or repointed, since `m_values.clear()` follows. It gives up and the full reset runs instead when it meets a counter at 255 (saturated, never decremented again), a counter at 0 on the way (only a key mutated in place can do that), or when the walk has visited as many groups as the index has (a step budget: survivors far from home cannot make the walk visit more groups than the reset writes). A hash that throws is handled like every other `catch (...)` in the header: reset the index, clear the values, rethrow. `bucket_count()` does not change either way. The measurements below were taken with the per-entry path inside `clear()` (commit 14432e2f); the walk measured is the one `clear(clear_mode::sparse)` runs, without the budget check.
+
+The harness reserves the table to a peak (10000: 1024 groups, inside every cache; 4000000: 524288 groups, 46 MB of index, past the 16 MB L3 of one CCX), fills N = groups / ratio fresh keys from a shuffled pool (a new window per sample, so no sequence repeats) and clears. *hot*: the clear alone, right after the fill (median of 201). *cold*: the clear alone after streaming 256 MB through the cache (median of 21). *loop*: fill and clear back to back, per round (median of 7 batches of ≥ 20 ms). The sides: main (`7c58a8b`), every clear per entry (the constant set to 1), and the chosen gate. The table is the median of three passes; the ratio is main over per entry, above 1 the per-entry clear is faster.
+
+**The clear alone, in cache** (peak 10000, hot), main / per entry, clang / gcc:
+
+| groups per entry | `uint64_t` | 16 B | 135 B | 1 KB |
+|---|---|---|---|---|
+| 2 | 0.39 / 0.52 | 0.78 / 0.72 | 0.62 / 0.64 | 0.68 / 0.64 |
+| 4 | 1.30 / 1.09 | 0.90 / 0.88 | 0.68 / 0.70 | 0.67 / 0.64 |
+| 8 | 3.91 / 2.27 | 1.09 / 1.13 | 0.81 / 0.82 | 0.38 / 0.35 |
+| 16 | 5.31 / 4.53 | 1.79 / 1.77 | 1.09 / 1.08 | 0.50 / 0.46 |
+| 24 | 7.64 / 6.58 | 3.34 / 2.37 | 1.40 / 1.37 | 0.62 / 0.57 |
+| 32 | 9.55 / 8.09 | 2.89 / 2.91 | 1.68 / 1.64 | 0.73 / 0.68 |
+| 48 | 12.62 / 11.67 | 4.14 / 4.13 | 2.39 / 2.28 | 0.99 / 0.92 |
+| 64 | 15.78 / 13.40 | 5.28 / 5.08 | 2.96 / 2.93 | 1.22 / 1.14 |
+| 128 | 21.37 / 17.87 | 9.29 / 9.02 | 6.07 / 5.89 | 2.32 / 2.17 |
+| 1024 | 32.08 / 27.05 | 27.46 / 28.46 | 22.70 / 23.72 | 13.53 / 12.75 |
+
+**Out of cache** (peak 10000, cold):
+
+| groups per entry | `uint64_t` | 16 B | 135 B | 1 KB |
+|---|---|---|---|---|
+| 2 | 0.59 / 0.53 | 0.58 / 0.56 | 0.45 / 0.43 | 0.67 / 0.62 |
+| 4 | 1.05 / 0.96 | 0.80 / 0.76 | 0.53 / 0.51 | 0.62 / 0.65 |
+| 8 | 1.85 / 1.64 | 1.19 / 1.14 | 0.72 / 0.72 | 0.44 / 0.43 |
+| 16 | 3.24 / 2.96 | 1.61 / 1.73 | 1.11 / 1.05 | 0.64 / 0.62 |
+| 24 | 4.06 / 3.74 | 2.03 / 2.27 | 1.33 / 1.32 | 0.88 / 0.82 |
+| 32 | 4.71 / 4.72 | 2.06 / 2.62 | 1.44 / 1.49 | 1.01 / 0.98 |
+| 48 | 6.03 / 6.35 | 3.06 / 3.10 | 1.95 / 1.81 | 1.25 / 1.29 |
+| 64 | 7.33 / 6.63 | 2.82 / 3.41 | 2.26 / 2.23 | 1.43 / 1.34 |
+| 128 | 8.37 / 9.47 | 3.03 / 4.65 | 3.33 / 2.78 | 1.94 / 1.93 |
+| 1024 | 12.42 / 13.53 | 4.30 / 6.23 | 7.43 / 6.88 | 5.22 / 4.62 |
+
+**A table past the cache** (peak 4000000, cold):
+| groups per entry | `uint64_t` | 16 B | 135 B | 1 KB |
+|---|---|---|---|---|
+| 2 | 0.47 / 0.45 | 0.45 / 0.45 | 0.44 / 0.41 | 0.48 / 0.45 |
+| 4 | 0.92 / 0.86 | 0.68 / 0.68 | 0.52 / 0.52 | 0.52 / 0.49 |
+| 8 | 1.82 / 1.70 | 1.14 / 1.12 | 0.71 / 0.71 | 0.57 / 0.55 |
+| 16 | 3.65 / 3.35 | 2.03 / 2.04 | 1.09 / 1.05 | 0.71 / 0.68 |
+| 24 | 4.83 / 4.75 | 2.85 / 2.89 | 1.44 / 1.42 | 0.84 / 0.83 |
+| 32 | 6.73 / 6.37 | 3.70 / 3.76 | 1.72 / 1.72 | 0.97 / 0.95 |
+| 48 | 10.08 / 9.28 | 5.21 / 5.17 | 2.49 / 2.40 | 1.21 / 1.18 |
+| 64 | 12.47 / 11.44 | 6.82 / 6.77 | 3.06 / 3.07 | 1.45 / 1.41 |
+| 128 | 21.76 / 20.42 | 12.36 / 12.49 | 5.44 / 5.28 | 2.34 / 2.29 |
+| 1024 | 118.36 / 111.39 | 76.39 / 77.13 | 39.37 / 37.43 | 12.55 / 12.68 |
+
+The 4M peak hot reads like the cold one from 8 groups per entry on (u64 2.97 / 2.65 at 8, 12.1 / 10.3 at 16); the fill-and-clear loop shrinks every ratio towards 1, since the inserts cost the same on both sides (1 KB keys 0.72-1.01 between 8 and 32 groups per entry, integers 1.2-8.0x faster over the same range). Break-even, in groups per entry, both compilers alike: integers 4 (hot and cold), 16 B strings 8, 135 B strings 16, 1 KB strings 32-48.
+
+**The gate.** Every cell under "per entry when groups / entries > K", against main, from the same runs (hot, cold and loop, both peaks plus the 100k loop cells, four keys, 244 cells). The last column is the per-entry clear at exactly K groups per entry, which is what a table just past the threshold pays:
+
+| K | geomean main / K, clang / gcc | per key geomean u64 / 16 B / 135 B / 1 KB (clang) | worst cell, clang / gcc | at the threshold, worst, clang / gcc |
+|---|---|---|---|---|
+| 8 | 2.86 / 2.80 | 6.25 / 3.47 / 2.25 / 1.38 | 0.50 / 0.46 | 0.38 / 0.35 |
+| **16** | **2.74 / 2.69** | 5.41 / 3.26 / 2.23 / 1.43 | 0.62 / 0.57 | 0.50 / 0.46 |
+| 32 | 2.32 / 2.29 | 3.70 / 2.60 / 2.06 / 1.47 | 0.99 / 0.92 | 0.73 / 0.68 |
+| 64 | 1.79 / 1.78 | 2.27 / 1.89 / 1.71 / 1.41 | 1.00 / 1.00 | 1.12 / 1.08 |
+
+Every worst cell is a 1 KB key, in cache, at 1024 groups. K = 16 is within 5% of the best geomean, and K = 32, the issue's starting point, gives up a sixth of it, nearly all from integer and short string keys between 16 and 32 groups per entry, where the per-entry clear is 2-29x faster. What 16 gives up: a 1 KB key table holding between 1/16 and about 1/40 of its groups clears up to 2.2x slower than a reset in cache (gcc: 2.6 against 5.7 us at 64 entries in 1024 groups), 1.6x out of it; in the fill-and-clear loop that is 0.76-0.94. That loss is bounded by the inserts: emptying an entry costs its hash and its probe, which its insert paid already.
+
+**The chosen header, against main** (the same `clear_sparse.cpp` binaries, main and this header only, at 8 to 32 groups per entry and the 16-entry cells, three passes): at 8 and 16 groups per entry 0.92-1.07 in every cell, both compilers (main's code path, measured as noise); at 24 and 32 groups per entry what the per-entry column above predicts (gcc hot, 4M peak: u64 17.3x and 23.6x, 1 KB 0.84 and 1.00). #381's first table, `map<uint64_t, uint64_t>`, 16 entries, clear and refill, gcc (clang within 10%):
+
+| peak | main | this | |
+|---|---|---|---|
+| 10,000 | 1288 ns | 293 ns | 4.4x (at 64 groups per entry) |
+| 100,000 | 11.4 us | 327 ns | 35x |
+| 1,000,000 | 327 us | 344 ns | 950x |
+| 4,000,000 | 3300 us | 344 ns | 9600x |
+
+and with 1 KB keys at a 4M peak, 3367 us against 3.3 us, 1030x.
+
+**The score**, which never calls `clear()` (and since the review `clear()` is main's code, so this no longer applies): `solo.sh` builds, then five alternated rounds pinned to core 2, baseline/candidate 0.9916 under clang (rounds 0.969-1.002) and 0.9902 under gcc (0.964-1.009), inside the layout band. `perwl.sh -m ns`: every workload 0.98-1.04 (clang) and 0.97-1.03 (gcc); there is no ins/op column in this container, so the decisive per-workload instruction count was not taken.
+
+**Tests** (`test/unit/clear_per_entry.cpp`, every map and set shape): a table grown to 20000 entries over 8192 groups and erased down to a full home group, three keys that overflowed past it and five others, then cleared (per entry) and, kept full, cleared (reset): both leave every fingerprint and counter zero, the same bucket count, and refill to the same index bytes as a fresh table with the same hits and misses; the boundary at groups / 16 read as hash calls, and `clear()` and `clear(clear_mode::reset)` never hashing; counters at 254 (walked) and 255 (reset), and a 255 left by erased entries; a mutated key; a hash that throws halfway through (`REQUIRE_THROWS`, then empty, index zero and refilled), and `clear()` with the same hash armed to throw at once not throwing; 2000 entries 125 groups deep in 65536 groups (126000 visits) giving up after exactly the entry whose walk crosses 65536 visits, and 500 of them walked to the end; keys moved out of a sparse `map<std::unique_ptr<int>, int>` and then `clear()`: zero hash calls. Three hand mutants of the revision are each caught: no budget, a swallowed exception, and the per-entry path back inside `clear()`. `scripts/mutate/mutate.py --diff --no-quick-reject`: 66 mutants, 36 caught by a test, 21 by the compiler, 5 hung, 4 survived. Two survivors were the 255 checks, killed by the 254/255 case added after the sweep; two are equivalent, the `&&` of the exception guard (a `try` around a hash that cannot throw) and `return true` turned `false` after a finished walk (a reset after the walk, slower and right). The tools syntax pre-filter refuses every mutant here, compiler and all, because in a unity build it borrows the first compile command, which is fmts own chunk when fmt is a subproject; without `--no-quick-reject` the sweep reads 66 "compiler".
+
+**Noise.** A shared host: the cgroup has ~32 cores and another job kept ~20 of them busy. The gcc run's three passes agreed to a median 3.7% (p90 9%) per cell, the clang run's to 29% (p90 75%), and main over per entry within one pass to 13% (p90 45%) under clang and 2.9% under gcc. The clang run's medians agree with gcc's and with its own first pass, and every conclusion above is drawn from both. The 1 KB cells at a 4M peak (each clear frees 16k-262k strings) are the noisiest.
+
+**Re-run with `clear(clear_mode::sparse)`** (2026-11-09, after the review; AMD EPYC 7J13 on a shared host, clang 21.1.8 and gcc 14.2, `clear_sparse.sh -r 7c58a8b`, three passes each, pinned to core 33). Core 33 was idle before the run, but its SMT sibling 97 was busy for 83 of the 142 minutes (down to 38% idle), and the host's load average was 34-50 throughout. Pass-to-pass spread of the per-cell medians, main / K = 16 / per entry: clang median 14 / 14 / 18% (p90 51 / 63 / 78%), gcc median 22 / 25 / 33% (p90 52 / 75 / 81%). The main/per-entry ratio within one pass spreads 16% (clang) and 25% (gcc) at the median. That is as noisy as the first run, so this run picks no K. What it shows, both compilers: geomean main/K over the same 244 cells is 3.01 / 2.93 for K = 8, 2.87 / 2.79 for 16, 2.40 / 2.35 for 32 and 1.82 / 1.81 for 64 (clang / gcc). The worst cell at K = 16 is again a 1 KB key in cache at 1024 groups (0.64 / 0.63), with the same order as the first run. #381's first table (16 `uint64_t` entries, fill and clear): main 1081 / 1336 ns at a 10k peak, 10.6 / 12.6 us at 100k, 190 / 200 us at 1M and 2.86 / 4.71 ms at 4M; `clear(clear_mode::sparse)` 212-421 ns at every peak (clang / gcc medians of three passes). A K should come from an idle machine.
+
+**On the 7950X, which picks the K** (2026-11-11; Ryzen 9 7950X, clang 22.1.8 and gcc 16.2.1, THP madvise, `clear_sparse.sh -r origin/main` (`4c8dd1e`), three passes each, pinned to core 2 at a fixed frequency). One pass takes 6.5 minutes. Pass-to-pass spread of a cell's median: 1.2-2.0% at the median for every side and both compilers, 5-14% at p90. Where main and the K = 16 header run the same reset (2 to 16 groups per entry) the K = 16 header over main reads a median of 1.00-1.02 in hot, cold and loop under both compilers. The gate over the same 252 cells, main / K, above 1 is faster, clang / gcc:
+
+| K | geomean | `uint64_t` | 16 B | 135 B | 1 KB | worst cell |
+|---|---|---|---|---|---|---|
+| 8 | 3.28 / 3.25 | 6.72 / 6.91 | 3.78 / 3.76 | 2.95 / 2.83 | 1.54 / 1.52 | 0.39 / 0.39 |
+| **16** | **3.16 / 3.14** | 5.92 / 6.07 | 3.57 / 3.56 | 2.87 / 2.78 | 1.64 / 1.62 | 0.52 / 0.49 |
+| 24 | 2.97 / 2.95 | 5.06 / 5.17 | 3.30 / 3.28 | 2.73 / 2.66 | 1.70 / 1.68 | 0.61 / 0.58 |
+| 32 | 2.74 / 2.73 | 4.23 / 4.32 | 2.99 / 2.98 | 2.56 / 2.51 | 1.73 / 1.71 | 0.85 / 0.81 |
+| 48 | 2.45 / 2.45 | 3.43 / 3.49 | 2.63 / 2.63 | 2.34 / 2.30 | 1.71 / 1.70 | 0.99 / 1.00 |
+| 64 | 2.15 / 2.15 | 2.73 / 2.76 | 2.26 / 2.26 | 2.08 / 2.06 | 1.66 / 1.65 | 1.00 / 1.00 |
+
+The ranking is the one both shared-host runs gave, so K = 16 stays: 4% under the best geomean (K = 8) and 15% over K = 32. Every worst cell is again a 1 KB key at a 10000 peak, hot. At K = 16 that is 24 groups per entry, 780 ns for the reset against 1500 ns (clang) and 1580 ns (gcc) per entry, so about 2x slower; in the fill-and-clear loop the same cell reads 0.81 / 0.81. Break-even in groups per entry: integers 4, 16 B strings 8, 135 B strings 16, 1 KB strings 48-64, which is one step later for 1 KB keys than on the shared hosts. #381's first table, 16 entries, fill and clear, clang / gcc: 582 / 578 ns against 89 / 87 ns at a 10000 peak (6.5x / 6.7x), and 827 / 812 us against 98 / 94 ns at a 4M peak (8500x / 8600x); with 1 KB keys at 4M 825 / 823 us against 1.2 / 1.3 us. The hot cells at a 10000 peak and 128 or 1024 groups per entry time 20-50 ns with a clock that ticks in 10 ns, so their ratios (17.33, 26.00) are the clock and nothing more; they are on the same side of every K in the table and do not move the ranking.
+
+**What this says and does not say.** The threshold is on `size()` and the group count only, so the result is the same on every run (#248) and `bucket_count()` never moves: "reserve once, then clear and refill" keeps its array. The per-entry clear leaves the index exactly as the reset does whenever the counters are what the table's own inserts and erases made them; it can leave a counter above zero where the reset would not in three cases: a counter that saturated at 255 and that the remaining entries do not pass (it stays 255, as it already did across erases), an index loaded through `trust::unchecked` or a checked load whose counters are higher than its entries need (the check verifies slots, not counters), and a key mutated in place whose new sequence happens to reach its slot. Each costs probe length, never a wrong answer, and `rehash()` or the next reset clears it. Its cost is the sum of the entries' probe lengths, which is what inserting them cost, capped at one visit per group: a table whose few survivors sit far from home (a review constructed 64 survivors 3072 groups deep) walks until the budget runs out and then resets. The budget caps the walk's group visits at what the reset writes; the visits are scattered and each hashes, where the reset writes in order, so it caps visits, not time (the review's "about 2x a reset" holds only for cheap hashes, unmeasured). Two compilers, one x86 machine; no ARM, no MSVC, and no instruction counts (`perf_event_paranoid` 4 in the container).
 
 ## The rehash and its pipeline
 
@@ -3732,6 +3946,22 @@ A `segmented_map<coord, uint64_t>` of three `int32_t`, the key written field by 
 Hashing 12 byte keys already in memory, cycles per hash: clang 4.60 -> 6.01, gcc 4.09 -> 5.53 (3 loads, 2 shifts and 2 ors against 2 loads). Strings of 8-16 bytes of run-time length: identical instructions (clang 25.00, gcc 22.00), identical cycles. Reading each word once instead of the middle word twice changed nothing: the asm is not volatile, so the compiler already merges the two reads. The caller corpus, main against this: `struct_key` (#311's loop) 150.3 -> 46.5 and 840.7 -> 242.6 under clang, 150.3 -> 41.6 and 836.3 -> 242.6 under gcc; every other cell within 1.02 (clang) and 1.06 (gcc, the build at 4M, identical instructions). gcc's string loops lost instructions (`string_hit` 119.5 -> 110.5, the MySQL pattern 136.8 -> 131.8) although strings never take the new path: gcc's inliner decides differently about the larger `hash_bytes`, a gain here and not a property of the change.
 
 What this says and does not say: keys of other sizes, keys with fields narrower than 4 bytes (a 2 byte field stored on its own is still spanned) and MSVC keep the 8 byte reads; for those the usage note in `doc/usage.md` recommends hashing the fields as values. One CPU: store forwarding rules differ between microarchitectures, and that a 4 byte load inside an 8 byte store is forwarded was measured on Zen 4 only.
+
+### Where `hash_bytes` spends its time in the score, and a prefetch of the key's bytes ahead of the rehash ring: nothing
+
+*2026-11-10 · no issue · rejected · Ryzen 9 7950X, clang 22, `perf record` on `bench_quick_overall_udm`, `scripts/ab/rehash_key_prefetch.patch`, `scripts/ab/back_pointer.sh` with `AB_PATCH`, 3 rounds*
+
+Asked as "can we optimize the hash?". `hash_bytes` is 10.3% of the score's cycles, the largest single symbol. Within it, 17.5% of the samples sit on the instruction after the two 8 byte reads of the short path and 10.6% after the tail reads of the 17 to 144 byte path, and 13% and 7.5% on the two `ret`, which is the multiply chain retiring. So more than a quarter of the function is waiting for the key's bytes and not computing. That is not something a different hash changes.
+
+The one place where the map knows early which stored keys it will hash is the rehash: `fill_buckets_from_values` walks the values in order. The patch prefetches `key.data()` sixteen elements ahead of the ring's hash, for `std::basic_string` keys only. String build, patched/base:
+
+| entries | 50000 | 200000 | 800000 | 2000000 | 4000000 |
+|---|---|---|---|---|---|
+| build | 0.995 | 0.995 | 0.982 | 1.004 | 0.991 |
+
+**What this says.** Nothing to gain. In a build the keys were allocated in insertion order, the rehash reads them in insertion order, and the hardware prefetcher already follows that stream.
+
+**What it does not say.** A table whose keys were allocated in another order than they are stored in (after a churn, or strings that came from elsewhere) was not measured. The integer hash was not touched: it is one 128 bit multiply and a xor, and a single `imul` would save the xor and leave keys that differ only in their high bits (doubles, aligned pointers shifted up) with one fingerprint.
 
 ## Memory: huge pages, segmented_map, teardown order
 
