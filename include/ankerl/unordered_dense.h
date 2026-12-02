@@ -67,11 +67,9 @@
 #ifdef _MSC_VER
 #    define ANKERL_UNORDERED_DENSE_NOINLINE __declspec(noinline)
 #    define ANKERL_UNORDERED_DENSE_FORCEINLINE __forceinline
-#    define ANKERL_UNORDERED_DENSE_FLATTEN
 #else
 #    define ANKERL_UNORDERED_DENSE_NOINLINE __attribute__((noinline))
 #    define ANKERL_UNORDERED_DENSE_FORCEINLINE inline __attribute__((always_inline))
-#    define ANKERL_UNORDERED_DENSE_FLATTEN __attribute__((flatten))
 #endif
 
 // Data prefetch hint, a no-op where there is nothing to spell it with. MSVC has no
@@ -362,13 +360,15 @@ inline void mum(std::uint64_t* a, std::uint64_t* b) {
 // harmless because the chain carries the position. The secrets have wyhash's property, every
 // byte with four bits set, odd, and were drawn once from a fixed seed.
 [[maybe_unused]] [[nodiscard]] inline auto hash_bytes(void const* key, std::size_t len) -> std::uint64_t {
-    static constexpr auto secret = std::array{
-        UINT64_C(0xa0761d6478bd642f), UINT64_C(0xe7037ed1a0b428db), UINT64_C(0x8ebc6af09c88c6e3), UINT64_C(0x589965cc75374cc3),
-        UINT64_C(0x2d358dccaa6c78a5), UINT64_C(0x8bb84b93962eacc9), UINT64_C(0x4b33a62ed433d4a3), UINT64_C(0xa693c93927d87217),
-        UINT64_C(0x2b63728e53473c2b), UINT64_C(0x696cb2a95635a3c5), UINT64_C(0xa9ccd81ed1b29359), UINT64_C(0x5c2d66ace48db84d),
-        UINT64_C(0x69a99c5c53b4ca2d), UINT64_C(0x9a9c5a1b27d10f69), UINT64_C(0x2b27f02dc3d4360f), UINT64_C(0x2b39665c8d2d5553),
-        UINT64_C(0x966cd8878bb4b187), UINT64_C(0xc6351e99932b1ee1), UINT64_C(0xd1c5d24d63c959c9), UINT64_C(0x56c54d9c955aca2b),
-        UINT64_C(0xd136d27872563559)};
+    // Double braces for clang 5, which warns about the single pair (-Wmissing-braces).
+    static constexpr auto secret = std::array<std::uint64_t, 21>{
+        {UINT64_C(0xa0761d6478bd642f), UINT64_C(0xe7037ed1a0b428db), UINT64_C(0x8ebc6af09c88c6e3),
+         UINT64_C(0x589965cc75374cc3), UINT64_C(0x2d358dccaa6c78a5), UINT64_C(0x8bb84b93962eacc9),
+         UINT64_C(0x4b33a62ed433d4a3), UINT64_C(0xa693c93927d87217), UINT64_C(0x2b63728e53473c2b),
+         UINT64_C(0x696cb2a95635a3c5), UINT64_C(0xa9ccd81ed1b29359), UINT64_C(0x5c2d66ace48db84d),
+         UINT64_C(0x69a99c5c53b4ca2d), UINT64_C(0x9a9c5a1b27d10f69), UINT64_C(0x2b27f02dc3d4360f),
+         UINT64_C(0x2b39665c8d2d5553), UINT64_C(0x966cd8878bb4b187), UINT64_C(0xc6351e99932b1ee1),
+         UINT64_C(0xd1c5d24d63c959c9), UINT64_C(0x56c54d9c955aca2b), UINT64_C(0xd136d27872563559)}};
 
     auto const* p = static_cast<std::uint8_t const*>(key);
     std::uint64_t seed = secret[0];
@@ -1231,8 +1231,9 @@ private:
         }
     };
 
-    // slow path: need to allocate a new segment every once in a while
-    void increase_capacity() {
+    // Slow path, once per segment, so out of line: the allocator's allocation path stays out of every
+    // insert site (#395).
+    ANKERL_UNORDERED_DENSE_NOINLINE void increase_capacity() {
         auto ba = Allocator(m_blocks.get_allocator());
 
         // Room for the pointer first. push_back is the other thing here that can throw -- it
@@ -1522,12 +1523,15 @@ struct group_block : Group {
 // The bytes table::index() hands out (#299): no padding, so the bytes are the whole state, and the
 // sizes every number about the index in notes/index-design.md is in. group_big's index is four bytes
 // on a 32 bit target, which makes its block 88 there; index_format_id keeps the two apart.
-static_assert(sizeof(group_block<bucket_type::group>) == 88 &&
-                  std::has_unique_object_representations_v<group_block<bucket_type::group>>,
-              "group_block<group> must stay 88 bytes without padding");
-static_assert((sizeof(std::size_t) != 8 || sizeof(group_block<bucket_type::group_big>) == 152) &&
-                  std::has_unique_object_representations_v<group_block<bucket_type::group_big>>,
+static_assert(sizeof(group_block<bucket_type::group>) == 88, "group_block<group> must stay 88 bytes without padding");
+static_assert(sizeof(std::size_t) != 8 || sizeof(group_block<bucket_type::group_big>) == 152,
               "group_block<group_big> must stay 152 bytes without padding on a 64 bit target");
+#    if defined(__cpp_lib_has_unique_object_representations)
+static_assert(std::has_unique_object_representations_v<group_block<bucket_type::group>>,
+              "group_block<group> must have unique object representations");
+static_assert(std::has_unique_object_representations_v<group_block<bucket_type::group_big>>,
+              "group_block<group_big> must have unique object representations");
+#    endif
 
 // An empty table's index (#329): as many groups as the smallest array has, every slot empty and every
 // counter zero, shared by every table of this group type without an array of its own, and never
@@ -1537,7 +1541,7 @@ static_assert((sizeof(std::size_t) != 8 || sizeof(group_block<bucket_type::group
 inline constexpr std::size_t sentinel_groups = 4;
 
 template <typename Group>
-[[nodiscard]] auto sentinel_blocks() -> group_block<Group>* {
+[[nodiscard]] auto sentinel_blocks() noexcept -> group_block<Group>* {
     static std::array<group_block<Group>, sentinel_groups> static_blocks{};
     return static_blocks.data();
 }
@@ -3312,11 +3316,15 @@ private:
         return it_isinserted;
     }
 
-    // The value container's emplace_back, inlined whatever the caller's inlining budget: gcc runs
-    // out of it in a large insert loop and calls emplace_back out of line, and a map that is a local
-    // of the caller is then written to the stack and read back around every call (#321).
+    // The value container's emplace_back. The always_inline wrapper is not neutral: calling
+    // emplace_back directly from place_element_at makes clang call it out of line for a
+    // map<std::string, std::vector<std::string>>, which it inlines through this.
+    //
+    // Not `flatten` (5.2.0 to 5.3.3): it inlined the value's constructor, the container's growth
+    // and the allocator too, up to a minute of gcc per try_emplace, for a few percent of gcc's
+    // instructions in one benchmark binary (#395, notes "`flatten` on `append_value` removed").
     template <typename... Args>
-    ANKERL_UNORDERED_DENSE_FORCEINLINE ANKERL_UNORDERED_DENSE_FLATTEN void append_value(Args&&... args) {
+    ANKERL_UNORDERED_DENSE_FORCEINLINE void append_value(Args&&... args) {
         m_values.emplace_back(std::forward<Args>(args)...);
     }
 
